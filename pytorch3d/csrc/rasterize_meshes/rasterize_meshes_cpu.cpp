@@ -314,7 +314,12 @@ RasterizeMeshesNaiveCpu(
     const int faces_per_pixel,
     const bool perspective_correct,
     const bool clip_barycentric_coords,
-    const bool cull_backfaces) {
+    const bool cull_backfaces,
+    const bool /*compute_extras*/) {
+  // compute_extras is accepted for API symmetry with the CUDA path, but the
+  // CPU implementation always populates zbuf and barycentric buffers (the
+  // VRAM optimisation has no analogue on CPU). The Python autograd wrapper
+  // is responsible for not propagating compute_extras=false on CPU tensors.
   if (face_verts.ndimension() != 3 || face_verts.size(1) != 3 ||
       face_verts.size(2) != 3) {
     AT_ERROR("face_verts must have dimensions (num_faces, 3, 3)");

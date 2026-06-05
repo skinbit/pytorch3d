@@ -324,11 +324,15 @@ __global__ void RasterizeMeshesNaiveCudaKernel(
 
     for (int k = 0; k < q_size; ++k) {
       face_idxs[idx + k] = q[k].idx;
-      zbuf[idx + k] = q[k].z;
       pix_dists[idx + k] = q[k].dist;
-      bary[(idx + k) * 3 + 0] = q[k].bary.x;
-      bary[(idx + k) * 3 + 1] = q[k].bary.y;
-      bary[(idx + k) * 3 + 2] = q[k].bary.z;
+      if (zbuf != nullptr) {
+        zbuf[idx + k] = q[k].z;
+      }
+      if (bary != nullptr) {
+        bary[(idx + k) * 3 + 0] = q[k].bary.x;
+        bary[(idx + k) * 3 + 1] = q[k].bary.y;
+        bary[(idx + k) * 3 + 2] = q[k].bary.z;
+      }
     }
   }
 }
@@ -344,7 +348,8 @@ RasterizeMeshesNaiveCuda(
     const int num_closest,
     const bool perspective_correct,
     const bool clip_barycentric_coords,
-    const bool cull_backfaces) {
+    const bool cull_backfaces,
+    const bool compute_extras) {
   TORCH_CHECK(
       face_verts.ndimension() == 3 && face_verts.size(1) == 3 &&
           face_verts.size(2) == 3,
@@ -392,9 +397,13 @@ RasterizeMeshesNaiveCuda(
   auto float_opts = face_verts.options().dtype(at::kFloat);
 
   at::Tensor face_idxs = at::full({N, H, W, K}, -1, long_opts);
-  at::Tensor zbuf = at::full({N, H, W, K}, -1, float_opts);
   at::Tensor pix_dists = at::full({N, H, W, K}, -1, float_opts);
-  at::Tensor bary = at::full({N, H, W, K, 3}, -1, float_opts);
+  at::Tensor zbuf = compute_extras
+      ? at::full({N, H, W, K}, -1, float_opts)
+      : at::empty({0}, float_opts);
+  at::Tensor bary = compute_extras
+      ? at::full({N, H, W, K, 3}, -1, float_opts)
+      : at::empty({0}, float_opts);
 
   if (face_idxs.numel() == 0) {
     AT_CUDA_CHECK(cudaGetLastError());
@@ -418,9 +427,9 @@ RasterizeMeshesNaiveCuda(
       W,
       K,
       face_idxs.data_ptr<int64_t>(),
-      zbuf.data_ptr<float>(),
+      compute_extras ? zbuf.data_ptr<float>() : nullptr,
       pix_dists.data_ptr<float>(),
-      bary.data_ptr<float>());
+      compute_extras ? bary.data_ptr<float>() : nullptr);
 
   AT_CUDA_CHECK(cudaGetLastError());
   return std::make_tuple(face_idxs, zbuf, bary, pix_dists);
@@ -483,12 +492,19 @@ __global__ void RasterizeMeshesBackwardCudaKernel(
       const float2 v1xy = make_float2(v1.x, v1.y);
       const float2 v2xy = make_float2(v2.x, v2.y);
 
-      // Get upstream gradients for the face.
+      // Get upstream gradients for the face. grad_zbuf and grad_bary may be
+      // nullptr when the forward pass was called with compute_extras=false;
+      // in that case treat them as zero (their contribution to grad_face_verts
+      // is purely multiplicative — see the per-component writes below).
       const float grad_dist_upstream = grad_dists[i];
-      const float grad_zbuf_upstream = grad_zbuf[i];
-      const float grad_bary_upstream_w0 = grad_bary[i * 3 + 0];
-      const float grad_bary_upstream_w1 = grad_bary[i * 3 + 1];
-      const float grad_bary_upstream_w2 = grad_bary[i * 3 + 2];
+      const float grad_zbuf_upstream =
+          (grad_zbuf != nullptr) ? grad_zbuf[i] : 0.0f;
+      const float grad_bary_upstream_w0 =
+          (grad_bary != nullptr) ? grad_bary[i * 3 + 0] : 0.0f;
+      const float grad_bary_upstream_w1 =
+          (grad_bary != nullptr) ? grad_bary[i * 3 + 1] : 0.0f;
+      const float grad_bary_upstream_w2 =
+          (grad_bary != nullptr) ? grad_bary[i * 3 + 2] : 0.0f;
       const float3 grad_bary_upstream = make_float3(
           grad_bary_upstream_w0, grad_bary_upstream_w1, grad_bary_upstream_w2);
 
@@ -566,22 +582,38 @@ __global__ void RasterizeMeshesBackwardCudaKernel(
 at::Tensor RasterizeMeshesBackwardCuda(
     const at::Tensor& face_verts, // (F, 3, 3)
     const at::Tensor& pix_to_face, // (N, H, W, K)
-    const at::Tensor& grad_zbuf, // (N, H, W, K)
-    const at::Tensor& grad_bary, // (N, H, W, K, 3)
+    const at::Tensor& grad_zbuf, // (N, H, W, K) or empty(0) if disabled
+    const at::Tensor& grad_bary, // (N, H, W, K, 3) or empty(0) if disabled
     const at::Tensor& grad_dists, // (N, H, W, K)
     const bool perspective_correct,
     const bool clip_barycentric_coords) {
+  // Empty grad_zbuf / grad_bary signal that the forward was called with
+  // compute_extras=false. In that case we pass nullptr to the kernel and
+  // skip the gradient contributions from those buffers (they would be zero
+  // anyway since the buffers were never written to and never used by the
+  // downstream loss).
+  const bool has_zbuf = grad_zbuf.numel() > 0;
+  const bool has_bary = grad_bary.numel() > 0;
+
   // Check inputs are on the same device
   at::TensorArg face_verts_t{face_verts, "face_verts", 1},
       pix_to_face_t{pix_to_face, "pix_to_face", 2},
-      grad_zbuf_t{grad_zbuf, "grad_zbuf", 3},
-      grad_bary_t{grad_bary, "grad_bary", 4},
       grad_dists_t{grad_dists, "grad_dists", 5};
   at::CheckedFrom c = "RasterizeMeshesBackwardCuda";
-  at::checkAllSameGPU(
-      c, {face_verts_t, pix_to_face_t, grad_zbuf_t, grad_bary_t, grad_dists_t});
-  at::checkAllSameType(
-      c, {face_verts_t, grad_zbuf_t, grad_bary_t, grad_dists_t});
+  std::vector<at::TensorArg> gpu_args = {face_verts_t, pix_to_face_t, grad_dists_t};
+  std::vector<at::TensorArg> type_args = {face_verts_t, grad_dists_t};
+  at::TensorArg grad_zbuf_t{grad_zbuf, "grad_zbuf", 3};
+  at::TensorArg grad_bary_t{grad_bary, "grad_bary", 4};
+  if (has_zbuf) {
+    gpu_args.push_back(grad_zbuf_t);
+    type_args.push_back(grad_zbuf_t);
+  }
+  if (has_bary) {
+    gpu_args.push_back(grad_bary_t);
+    type_args.push_back(grad_bary_t);
+  }
+  at::checkAllSameGPU(c, gpu_args);
+  at::checkAllSameType(c, type_args);
 
   // This is nondeterministic because atomicAdd
   at::globalContext().alertNotDeterministic("RasterizeMeshesBackwardCuda");
@@ -606,6 +638,10 @@ at::Tensor RasterizeMeshesBackwardCuda(
   const size_t blocks = 1024;
   const size_t threads = 64;
 
+  // Hold contiguous copies in locals so the temporaries survive until kernel launch.
+  at::Tensor grad_zbuf_c = has_zbuf ? grad_zbuf.contiguous() : grad_zbuf;
+  at::Tensor grad_bary_c = has_bary ? grad_bary.contiguous() : grad_bary;
+
   RasterizeMeshesBackwardCudaKernel<<<blocks, threads, 0, stream>>>(
       face_verts.contiguous().data_ptr<float>(),
       pix_to_face.contiguous().data_ptr<int64_t>(),
@@ -615,8 +651,8 @@ at::Tensor RasterizeMeshesBackwardCuda(
       H,
       W,
       K,
-      grad_zbuf.contiguous().data_ptr<float>(),
-      grad_bary.contiguous().data_ptr<float>(),
+      has_zbuf ? grad_zbuf_c.data_ptr<float>() : nullptr,
+      has_bary ? grad_bary_c.data_ptr<float>() : nullptr,
       grad_dists.contiguous().data_ptr<float>(),
       grad_face_verts.data_ptr<float>());
 
@@ -726,11 +762,15 @@ __global__ void RasterizeMeshesFineCudaKernel(
     const int pix_idx = n * H * W * K + yidx * W * K + xidx * K;
     for (int k = 0; k < q_size; k++) {
       face_idxs[pix_idx + k] = q[k].idx;
-      zbuf[pix_idx + k] = q[k].z;
       pix_dists[pix_idx + k] = q[k].dist;
-      bary[(pix_idx + k) * 3 + 0] = q[k].bary.x;
-      bary[(pix_idx + k) * 3 + 1] = q[k].bary.y;
-      bary[(pix_idx + k) * 3 + 2] = q[k].bary.z;
+      if (zbuf != nullptr) {
+        zbuf[pix_idx + k] = q[k].z;
+      }
+      if (bary != nullptr) {
+        bary[(pix_idx + k) * 3 + 0] = q[k].bary.x;
+        bary[(pix_idx + k) * 3 + 1] = q[k].bary.y;
+        bary[(pix_idx + k) * 3 + 2] = q[k].bary.z;
+      }
     }
   }
 }
@@ -746,7 +786,8 @@ RasterizeMeshesFineCuda(
     const int faces_per_pixel,
     const bool perspective_correct,
     const bool clip_barycentric_coords,
-    const bool cull_backfaces) {
+    const bool cull_backfaces,
+    const bool compute_extras) {
   TORCH_CHECK(
       face_verts.ndimension() == 3 && face_verts.size(1) == 3 &&
           face_verts.size(2) == 3,
@@ -786,9 +827,13 @@ RasterizeMeshesFineCuda(
   auto float_opts = face_verts.options().dtype(at::kFloat);
 
   at::Tensor face_idxs = at::full({N, H, W, K}, -1, long_opts);
-  at::Tensor zbuf = at::full({N, H, W, K}, -1, float_opts);
   at::Tensor pix_dists = at::full({N, H, W, K}, -1, float_opts);
-  at::Tensor bary = at::full({N, H, W, K, 3}, -1, float_opts);
+  at::Tensor zbuf = compute_extras
+      ? at::full({N, H, W, K}, -1, float_opts)
+      : at::empty({0}, float_opts);
+  at::Tensor bary = compute_extras
+      ? at::full({N, H, W, K, 3}, -1, float_opts)
+      : at::empty({0}, float_opts);
 
   if (face_idxs.numel() == 0) {
     AT_CUDA_CHECK(cudaGetLastError());
@@ -815,9 +860,9 @@ RasterizeMeshesFineCuda(
       W,
       K,
       face_idxs.data_ptr<int64_t>(),
-      zbuf.data_ptr<float>(),
+      compute_extras ? zbuf.data_ptr<float>() : nullptr,
       pix_dists.data_ptr<float>(),
-      bary.data_ptr<float>());
+      compute_extras ? bary.data_ptr<float>() : nullptr);
 
   return std::make_tuple(face_idxs, zbuf, bary, pix_dists);
 }

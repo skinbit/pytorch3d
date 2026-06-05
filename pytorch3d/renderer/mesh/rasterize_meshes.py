@@ -41,6 +41,7 @@ def rasterize_meshes(
     cull_backfaces: bool = False,
     z_clip_value: Optional[float] = None,
     cull_to_frustum: bool = False,
+    compute_extras: bool = True,
 ):
     """
     Rasterize a batch of meshes given the shape of the desired output image.
@@ -234,6 +235,7 @@ def rasterize_meshes(
         perspective_correct,
         clip_barycentric_coords,
         cull_backfaces,
+        compute_extras,
     )
 
     if z_clip_value is not None or cull_to_frustum:
@@ -292,7 +294,14 @@ class _RasterizeFaceVerts(torch.autograd.Function):
         cull_backfaces: bool = False,
         z_clip_value: Optional[float] = None,
         cull_to_frustum: bool = True,
+        compute_extras: bool = True,
     ):
+        # The CPU implementation always allocates zbuf/bary regardless of the
+        # compute_extras flag (no analogue VRAM win on CPU and the CPU backward
+        # cannot consume empty grad tensors via accessors). Only request the
+        # skip on CUDA, where it actually frees memory.
+        effective_compute_extras = compute_extras or not face_verts.is_cuda
+        print(f"[DIAG] _RasterizeFaceVerts.forward: compute_extras={compute_extras} is_cuda={face_verts.is_cuda} effective={effective_compute_extras}", flush=True)
         # pyre-fixme[16]: Module `pytorch3d` has no attribute `_C`.
         pix_to_face, zbuf, barycentric_coords, dists = _C.rasterize_meshes(
             face_verts,
@@ -307,12 +316,20 @@ class _RasterizeFaceVerts(torch.autograd.Function):
             perspective_correct,
             clip_barycentric_coords,
             cull_backfaces,
+            effective_compute_extras,
         )
 
         ctx.save_for_backward(face_verts, pix_to_face)
         ctx.mark_non_differentiable(pix_to_face)
+        if not effective_compute_extras:
+            # zbuf and barycentric_coords are empty placeholders; declare them
+            # non-differentiable so autograd will pass None for their grads,
+            # which we translate to empty placeholders in backward().
+            ctx.mark_non_differentiable(zbuf)
+            ctx.mark_non_differentiable(barycentric_coords)
         ctx.perspective_correct = perspective_correct
         ctx.clip_barycentric_coords = clip_barycentric_coords
+        ctx.compute_extras = effective_compute_extras
         return pix_to_face, zbuf, barycentric_coords, dists
 
     @staticmethod
@@ -329,7 +346,18 @@ class _RasterizeFaceVerts(torch.autograd.Function):
         grad_perspective_correct = None
         grad_clip_barycentric_coords = None
         grad_cull_backfaces = None
+        grad_compute_extras = None
         face_verts, pix_to_face = ctx.saved_tensors
+        # When compute_extras=False on CUDA, grad_zbuf and grad_barycentric_coords
+        # are None (zbuf/bary were marked non-differentiable). Translate to empty
+        # tensors so the C++ backward can detect "no contribution" via numel()==0
+        # and pass nullptr to the CUDA kernel (no zero-fill alloc).
+        if grad_zbuf is None:
+            grad_zbuf = torch.empty(0, device=face_verts.device, dtype=face_verts.dtype)
+        if grad_barycentric_coords is None:
+            grad_barycentric_coords = torch.empty(
+                0, device=face_verts.device, dtype=face_verts.dtype
+            )
         grad_face_verts = _C.rasterize_meshes_backward(
             face_verts,
             pix_to_face,
@@ -352,6 +380,7 @@ class _RasterizeFaceVerts(torch.autograd.Function):
             grad_perspective_correct,
             grad_clip_barycentric_coords,
             grad_cull_backfaces,
+            grad_compute_extras,
         )
         return grads
 

@@ -121,6 +121,13 @@ class RasterizationSettings:
         cull_to_frustum: Whether to cull triangles outside the view frustum.
             Culling involves removing all faces which fall outside view frustum.
             Default is False for performance as often not needed.
+        compute_extras: If True (default), the rasterizer populates the zbuf and
+            barycentric coordinates buffers (each (N, H, W, K) and (N, H, W, K, 3)
+            respectively). If False, these are returned as empty placeholders and
+            their gradient is suppressed in the backward pass. Set this to False
+            when only `pix_to_face` and `dists` are needed downstream (e.g.
+            silhouette-only soft alpha rendering via `SoftSilhouetteShader`); this
+            saves substantial VRAM on CUDA at high resolutions / large K.
     """
 
     image_size: Union[int, Tuple[int, int]] = 256
@@ -134,6 +141,7 @@ class RasterizationSettings:
     cull_backfaces: bool = False
     z_clip_value: Optional[float] = None
     cull_to_frustum: bool = False
+    compute_extras: bool = True
 
 
 class MeshRasterizer(nn.Module):
@@ -263,6 +271,7 @@ class MeshRasterizer(nn.Module):
             cull_backfaces=raster_settings.cull_backfaces,
             z_clip_value=z_clip,
             cull_to_frustum=raster_settings.cull_to_frustum,
+            compute_extras=raster_settings.compute_extras,
         )
 
         return Fragments(

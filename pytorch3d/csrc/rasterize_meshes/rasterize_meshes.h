@@ -28,7 +28,8 @@ RasterizeMeshesNaiveCpu(
     const int faces_per_pixel,
     const bool perspective_correct,
     const bool clip_barycentric_coords,
-    const bool cull_backfaces);
+    const bool cull_backfaces,
+    const bool compute_extras);
 
 #ifdef WITH_CUDA
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
@@ -42,7 +43,8 @@ RasterizeMeshesNaiveCuda(
     const int num_closest,
     const bool perspective_correct,
     const bool clip_barycentric_coords,
-    const bool cull_backfaces);
+    const bool cull_backfaces,
+    const bool compute_extras);
 #endif
 // Forward pass for rasterizing a batch of meshes.
 //
@@ -116,7 +118,8 @@ RasterizeMeshesNaive(
     const int faces_per_pixel,
     const bool perspective_correct,
     const bool clip_barycentric_coords,
-    const bool cull_backfaces) {
+    const bool cull_backfaces,
+    const bool compute_extras) {
   // TODO: Better type checking.
   if (face_verts.is_cuda()) {
 #ifdef WITH_CUDA
@@ -133,7 +136,8 @@ RasterizeMeshesNaive(
         faces_per_pixel,
         perspective_correct,
         clip_barycentric_coords,
-        cull_backfaces);
+        cull_backfaces,
+        compute_extras);
 #else
     AT_ERROR("Not compiled with GPU support");
 #endif
@@ -151,7 +155,8 @@ RasterizeMeshesNaive(
         faces_per_pixel,
         perspective_correct,
         clip_barycentric_coords,
-        cull_backfaces);
+        cull_backfaces,
+        compute_extras);
   }
 }
 
@@ -344,7 +349,8 @@ RasterizeMeshesFineCuda(
     const int faces_per_pixel,
     const bool perspective_correct,
     const bool clip_barycentric_coords,
-    const bool cull_backfaces);
+    const bool cull_backfaces,
+    const bool compute_extras);
 #endif
 // Args:
 //    face_verts: Tensor of shape (F, 3, 3) giving (packed) vertex positions for
@@ -414,7 +420,8 @@ RasterizeMeshesFine(
     const int faces_per_pixel,
     const bool perspective_correct,
     const bool clip_barycentric_coords,
-    const bool cull_backfaces) {
+    const bool cull_backfaces,
+    const bool compute_extras) {
   if (face_verts.is_cuda()) {
 #ifdef WITH_CUDA
     CHECK_CUDA(face_verts);
@@ -429,7 +436,8 @@ RasterizeMeshesFine(
         faces_per_pixel,
         perspective_correct,
         clip_barycentric_coords,
-        cull_backfaces);
+        cull_backfaces,
+        compute_extras);
 #else
     AT_ERROR("Not compiled with GPU support");
 #endif
@@ -523,7 +531,8 @@ RasterizeMeshes(
     const int max_faces_per_bin,
     const bool perspective_correct,
     const bool clip_barycentric_coords,
-    const bool cull_backfaces) {
+    const bool cull_backfaces,
+    const bool compute_extras) {
   if (bin_size > 0 && max_faces_per_bin > 0) {
     // Use coarse-to-fine rasterization
     at::Tensor bin_faces = RasterizeMeshesCoarse(
@@ -544,7 +553,8 @@ RasterizeMeshes(
         faces_per_pixel,
         perspective_correct,
         clip_barycentric_coords,
-        cull_backfaces);
+        cull_backfaces,
+        compute_extras);
   } else {
     // Use the naive per-pixel implementation
     return RasterizeMeshesNaive(
@@ -557,6 +567,7 @@ RasterizeMeshes(
         faces_per_pixel,
         perspective_correct,
         clip_barycentric_coords,
-        cull_backfaces);
+        cull_backfaces,
+        compute_extras);
   }
 }
