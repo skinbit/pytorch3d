@@ -299,7 +299,13 @@ class SoftSilhouetteShader(nn.Module):
         Only want to render the silhouette so RGB values can be ones.
         There is no need for lighting or texturing
         """
-        colors = torch.ones_like(fragments.bary_coords)
+        # Derive colors' shape from pix_to_face rather than from bary_coords so
+        # this shader remains correct when the rasterizer was called with
+        # `compute_extras=False` (in that case `fragments.bary_coords` is an
+        # empty placeholder — using `ones_like` on it would yield shape `(0,)`
+        # and crash downstream in `sigmoid_alpha_blend`).
+        N, H, W, K = fragments.pix_to_face.shape
+        colors = fragments.pix_to_face.new_ones((N, H, W, K, 3), dtype=torch.float32)
         blend_params = kwargs.get("blend_params", self.blend_params)
         images = sigmoid_alpha_blend(colors, fragments, blend_params)
         return images

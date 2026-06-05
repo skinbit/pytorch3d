@@ -292,8 +292,6 @@ class _RasterizeFaceVerts(torch.autograd.Function):
         perspective_correct: bool = False,
         clip_barycentric_coords: bool = False,
         cull_backfaces: bool = False,
-        z_clip_value: Optional[float] = None,
-        cull_to_frustum: bool = True,
         compute_extras: bool = True,
     ):
         # The CPU implementation always allocates zbuf/bary regardless of the
@@ -301,7 +299,6 @@ class _RasterizeFaceVerts(torch.autograd.Function):
         # cannot consume empty grad tensors via accessors). Only request the
         # skip on CUDA, where it actually frees memory.
         effective_compute_extras = compute_extras or not face_verts.is_cuda
-        print(f"[DIAG] _RasterizeFaceVerts.forward: compute_extras={compute_extras} is_cuda={face_verts.is_cuda} effective={effective_compute_extras}", flush=True)
         # pyre-fixme[16]: Module `pytorch3d` has no attribute `_C`.
         pix_to_face, zbuf, barycentric_coords, dists = _C.rasterize_meshes(
             face_verts,
