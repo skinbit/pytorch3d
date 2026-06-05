@@ -138,7 +138,10 @@ def get_extensions():
 
         extra_compile_args["nvcc"] = nvcc_args
 
-    sources = [os.path.join(extensions_dir, s) for s in sources]
+    # setuptools rejects absolute paths in Extension sources; glob returns
+    # absolute paths because extensions_dir is absolute. Convert to relative
+    # paths from setup.py dir with forward slashes (setuptools requirement).
+    sources = [os.path.relpath(s, this_dir).replace(os.sep, "/") for s in sources]
 
     ext_modules = [
         extension(
